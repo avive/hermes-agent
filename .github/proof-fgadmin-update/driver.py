@@ -38,9 +38,11 @@ sys.path.insert(0, str(REPO))
 SIDE = sys.argv[1]
 HERE = Path(__file__).resolve().parent
 HOME = ROOT_HOME = Path(os.environ["HERMES_HOME"])
-# Unmapped: a home nested in the data root (not a profile), which the update owns but no profile
-# PID file/lock maps, so it takes the captured-argv replay path.
-ALT_HOME = ROOT_HOME / "unmapped-home"
+# Unmapped: a HERMES_HOME nested in the platform data root (%LOCALAPPDATA%\hermes) but not a
+# profile of it. The update invoked on it owns that home (update_scope_homes' nested rule), yet no
+# profile PID file/lock maps its gateway, so the pause records it as unmapped (captured-argv replay).
+from hermes_constants import _get_platform_default_hermes_home  # noqa: E402
+ALT_HOME = _get_platform_default_hermes_home() / "unmapped-home"
 OUT = Path(os.environ["RUNNER_TEMP"]) / "proof-fgadmin-update"
 OUT.mkdir(parents=True, exist_ok=True)
 SERVE = Path(os.environ["RUNNER_TEMP"]) / "serve.git"
@@ -339,7 +341,7 @@ def stage_filtered_shell():
 def use_home(home):
     global HOME
     HOME = home
-    ENV["HERMES_HOME"] = str(home)
+    ENV["HERMES_HOME"] = os.environ["HERMES_HOME"] = str(home)  # record_path() follows the leg's root
 
 
 def write_home():
@@ -639,8 +641,12 @@ def main():
     write_home()
     use_home(ALT_HOME)
     write_home()
+    from hermes_constants import get_default_hermes_root
+    alt_root = get_default_hermes_root()
     use_home(ROOT_HOME)
     hand_to_user(HOME)
+    hand_to_user(ALT_HOME.parent)
+    log("ALT_HOME " + json.dumps({"home": str(ALT_HOME), "root": str(alt_root)}))
     log("STAGE " + json.dumps(stage_update_source()))
     hand_to_user(SERVE)
     from hermes_constants import get_default_hermes_root
@@ -653,6 +659,16 @@ def main():
     if "pm repair" in text:
         rc, text = run([PY, "-m", "hermes_cli.main", "pm", "repair"], timeout=900)
         log(f"PM_REPAIR rc={rc} {text[-600:]!r}")
+    # The unmapped home's data root needs its own committed dependency environment.
+    use_home(ALT_HOME)
+    rc, text = run(runtime_command(REPO, ["--version"]))
+    log(f"ALT_RUNTIME_VERSION rc={rc} {text[-300:]!r}")
+    if rc or "pm repair" in text:
+        rc, text = run([PY, "-m", "hermes_cli.main", "pm", "repair"], timeout=1500)
+        log(f"ALT_PM_REPAIR rc={rc} {text[-600:]!r}")
+        rc, text = run(runtime_command(REPO, ["--version"]))
+        log(f"ALT_RUNTIME_VERSION2 rc={rc} {text[-300:]!r}")
+    use_home(ROOT_HOME)
     log("SHELL " + json.dumps(stage_filtered_shell()))
 
     leg_update("U_normal_fg", filtered_gateway=True)

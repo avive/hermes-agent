@@ -71,7 +71,7 @@ jobs:
           Set-Content -Path $empty -Value '' -NoNewline
           $p = Start-Process -FilePath "${{ steps.pm.outputs.python-path }}" -ArgumentList @('.github/proof-fgadmin-update/driver.py', '${{ matrix.side }}') -RedirectStandardOutput "$env:RUNNER_TEMP\driver.log" -RedirectStandardError "$env:RUNNER_TEMP\driver.err" -RedirectStandardInput $empty -NoNewWindow -PassThru; $p.WaitForExit()
           "driver exit=$($p.ExitCode)"
-          Get-Content "$env:RUNNER_TEMP\driver.log" | Select-String -Pattern '^(RESULT|SUMMARY|MACHINE|SHELL|VERSION|RUNTIME_VERSION|PM_REPAIR|STAGE|DRIVER_ERROR|===)' | ForEach-Object { $_.Line.Substring(0, [Math]::Min(6000, $_.Line.Length)) }
+          Get-Content "$env:RUNNER_TEMP\driver.log" | Select-String -Pattern '^(RESULT|SUMMARY|MACHINE|SHELL|VERSION|RUNTIME_VERSION|PM_REPAIR|STAGE|ALT_|DRIVER_ERROR|===)' | ForEach-Object { $_.Line.Substring(0, [Math]::Min(6000, $_.Line.Length)) }
           Get-Content "$env:RUNNER_TEMP\driver.err" -Tail 40
       - uses: actions/upload-artifact@v4
         if: always() && steps.tree.outputs.skip != '1'
