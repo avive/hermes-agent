@@ -1,0 +1,74 @@
+name: proof-fgadmin-restart
+# TEMPORARY proof (never merges): a manually elevated foreground `gateway run` keeps its token
+# across a messaging /restart; logon task / starts / Desktop refusal unchanged.
+on:
+  push:
+    branches: ['proof/fgadmin-restart-*']
+permissions:
+  contents: read
+env:
+  # Implementation branch for the head leg; the head job reports SKIP when it does not exist.
+  FIX_REF: fix/windows-foreground-restart
+  # Baseline tree (main at dispatch time of the proof).
+  BASE_SHA: 4d7a63f2cf6ccba9cb480e1274bfb8dc1fad29f8
+jobs:
+  ab:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    runs-on: windows-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select tree under test
+        id: tree
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          proof=$(git rev-parse HEAD)
+          if [ "${{ matrix.side }}" = head ]; then
+            if ! git fetch -q origin "+refs/heads/$FIX_REF:refs/remotes/origin/fix-under-test"; then
+              echo "RESULT {\"side\":\"head\",\"verdict\":\"SKIP no $FIX_REF\"}"
+              echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            git checkout -q --detach origin/fix-under-test
+            git checkout -q "$proof" -- .github/proof-fgadmin
+          else
+            git checkout -q --detach "$BASE_SHA"
+            git checkout -q "$proof" -- .github/proof-fgadmin
+          fi
+          echo "tree=$(git rev-parse HEAD)"
+          git status --short
+      - name: Set up locked Python
+        if: steps.tree.outputs.skip != '1'
+        id: pm
+        uses: ./.github/actions/setup-pm
+        timeout-minutes: 20
+        with:
+          extras: '[]'
+      - name: Drive
+        if: steps.tree.outputs.skip != '1'
+        shell: powershell
+        timeout-minutes: 50
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PYTHONUTF8: '1'
+        run: |
+          $empty = Join-Path $env:RUNNER_TEMP 'empty.txt'
+          Set-Content -Path $empty -Value '' -NoNewline
+          $p = Start-Process -FilePath "${{ steps.pm.outputs.python-path }}" -ArgumentList @('.github/proof-fgadmin/driver.py', '${{ matrix.side }}') -RedirectStandardOutput "$env:RUNNER_TEMP\driver.log" -RedirectStandardError "$env:RUNNER_TEMP\driver.err" -RedirectStandardInput $empty -NoNewWindow -PassThru; $p.WaitForExit()
+          "driver exit=$($p.ExitCode)"
+          Get-Content "$env:RUNNER_TEMP\driver.log" | Select-String -Pattern '^(RESULT|SUMMARY|MACHINE|SHELL|VERSION|RUNTIME_VERSION|PM_REPAIR|install|DRIVER_ERROR|===)' | ForEach-Object { $_.Line.Substring(0, [Math]::Min(4000, $_.Line.Length)) }
+          Get-Content "$env:RUNNER_TEMP\driver.err" -Tail 40
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tree.outputs.skip != '1'
+        with:
+          name: proof-${{ matrix.side }}
+          path: |
+            ${{ runner.temp }}/driver.log
+            ${{ runner.temp }}/driver.err
+            ${{ runner.temp }}/proof-fgadmin
+            ${{ env.HERMES_HOME }}/logs
