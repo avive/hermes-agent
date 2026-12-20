@@ -18,6 +18,8 @@ Legs (desktop shell staged as THIS user's filtered (normal) shell in this sessio
   S_admin_start_console  admin `gateway start` from a real interactive console -> ELEVATED (head only), no prompt
   R_admin[_console]_restart_of_normal    admin CLI restart (captured / real console) of a normal gateway -> normal
   R_admin[_console]_restart_of_admin_fg  admin CLI restart of an admin foreground run -> ELEVATED (head only)
+  Z_admin_restart_of_normal_no_shell     LAST: normal gateway, staged shell withdrawn, admin CLI restart
+                 -> no admin replacement serves (refusal or a normal replacement both pass)
 
 Every leg prints one ``RESULT {json}`` line with raw token facts and a contract verdict.
 The messaging platform is the chaos-suite fake adapter loaded as a REAL user plugin; /restart is a
@@ -68,10 +70,16 @@ EXPECT = {
                                             "console_interactive": True, "no_prompt": True},
     "L_logon_task": {"gateway_elevated": False, "same_user": True},
     "F_fg_restart_task": dict(_ELEV_KEEP),
+    # Last: staged shell withdrawn (no usable filtered desktop shell); refusal or normal both pass.
+    "Z_admin_restart_of_normal_no_shell": {"original_elevated": False, "shell_staged_before": True,
+                                           "precondition_no_shell": True,
+                                           "no_admin_replacement": True},
 }
 # Legs the regression makes red on BASE (4d7a63f2cf6c); every other leg must pass on both sides.
 BASE_RED = {"F_fg_restart", "S_admin_start_console", "R_admin_restart_of_admin_fg",
             "R_admin_console_restart_of_admin_fg", "F_fg_restart_task"}
+# Legs only reported on BASE (not part of its pass/fail): the no-shell case is a head contract.
+BASE_INFO = {"Z_admin_restart_of_normal_no_shell"}
 SUMMARY = []
 
 from hermes_dir_acl import process_elevation  # noqa: E402
@@ -318,6 +326,8 @@ def verdict(name, observed):
     bad = {k: (observed.get(k), v) for k, v in exp.items() if observed.get(k) != v}
     ok = not bad
     as_expected = ok if (SIDE != "base" or name not in BASE_RED) else not ok
+    if SIDE == "base" and name in BASE_INFO:
+        as_expected = True
     SUMMARY.append({"leg": name, "contract": "PASS" if ok else "FAIL", "side_as_expected": as_expected})
     return ("PASS" if ok else "FAIL " + json.dumps(bad)), as_expected
 
@@ -487,6 +497,81 @@ def leg_cli_restart(name, original, restart, console=False):
     finish(out, observed)
 
 
+def gateway_processes():
+    """Every live `gateway run` process (the pid file can lag or be absent on a refusal)."""
+    import psutil
+    found = []
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        cmd = " ".join(p.info.get("cmdline") or [])
+        if "hermes_cli.main" in cmd and " gateway run" in cmd:
+            found.append(facts(p.info["pid"]))
+    return found
+
+
+def withdraw_shell():
+    """Remove the staged same-user filtered desktop shell; explorer must not come back."""
+    fake = globals().get("_FAKE_SHELL")
+    if fake is not None:
+        subprocess.run(["taskkill", "/PID", str(fake.pid), "/T", "/F"], capture_output=True)
+    subprocess.run(["taskkill", "/F", "/IM", "explorer.exe"], capture_output=True)
+    for _ in range(20):
+        if not shell_facts().get("pid"):
+            break
+        time.sleep(1)
+    import psutil
+    explorers = [p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"]
+    shell = shell_facts()
+    return {"shell_after_withdraw": shell, "explorer_pids": explorers,
+            "precondition_no_shell": not shell.get("pid") and not explorers}
+
+
+def leg_no_shell_restart(name):
+    """Normal gateway, staged shell withdrawn, then an ADMIN CLI restart: no admin replacement may serve."""
+    log(f"=== leg {name}")
+    out = {"side": SIDE, "leg": name, "shell_before": shell_facts()}
+    d0 = diag_mark()
+    out["original_start"] = normal_start()
+    pid = wait_gateway(timeout=120)
+    out["original"] = facts(pid) if pid else None
+    if not pid:
+        out["error"] = "original gateway never came up"
+        stop_all()
+        finish(out, {})
+        return
+    out["withdraw"] = withdraw_shell()
+    try:
+        out["restart"] = admin_cli("gateway", "restart")
+    except subprocess.TimeoutExpired:
+        out["restart"] = {"rc": "timeout"}
+    new_pid = wait_gateway(not_pid=pid, timeout=90)
+    out["replacement"] = facts(new_pid) if new_pid else None
+    # Watch a while longer: a late or pid-file-less elevated gateway still counts.
+    seen, end = {}, time.time() + 30
+    while time.time() < end:
+        for g in gateway_processes():
+            seen[g["pid"]] = g
+        time.sleep(2)
+    out["gateway_processes_seen"] = list(seen.values())
+    out["normal_client_after"] = client(True)
+    out["elevated_client_after"] = client(False)
+    out["shell_at_end"] = shell_facts()
+    out["diag"] = [ln[-400:] for ln in diag_since(d0)]
+    admin_serving = [g["pid"] for g in seen.values() if g.get("elevated")]
+    if out["replacement"] and out["replacement"].get("elevated"):
+        admin_serving.append(out["replacement"]["pid"])
+    sb = out["shell_before"]
+    observed = {"original_elevated": out["original"].get("elevated"),
+                "shell_staged_before": bool(sb.get("pid") and sb.get("same_user") and sb.get("elevated") is False),
+                "precondition_no_shell": out["withdraw"]["precondition_no_shell"]
+                and not out["shell_at_end"].get("pid"),
+                "no_admin_replacement": not admin_serving,
+                "replacement_elevated": (out["replacement"] or {}).get("elevated")}
+    out["outcome"] = ("admin replacement serving" if admin_serving else
+                      "normal replacement" if out["replacement"] else "refused / no replacement")
+    stop_all(admin_serving)
+    finish(out, observed)
+
+
 def stage_filtered_shell():
     """This user's desktop shell under the UAC filtered token (a filtered explorer.exe exits within
     seconds on the hosted runner, #165444), as a minimal SetShellWindow process."""
@@ -573,6 +658,8 @@ def main():
         leg_start("L_logon_task", lambda: {"rc": run(["schtasks", "/Run", "/TN", task])[0]})
         leg_restart("F_fg_restart_task", filtered=False)
         run(["schtasks", "/Delete", "/F", "/TN", task])
+    # After every other case: same staged shell, then withdrawn (precondition verified in the leg).
+    leg_no_shell_restart("Z_admin_restart_of_normal_no_shell")
     log("SUMMARY " + json.dumps({"side": SIDE, "legs": SUMMARY, "all_as_expected": len(SUMMARY) == len(EXPECT)
                                  and all(r["side_as_expected"] for r in SUMMARY)}))
     log("=== done")
