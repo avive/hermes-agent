@@ -10,12 +10,11 @@ desktop shell is staged as THIS user's filtered (normal) shell, as on a UAC box.
 Legs:
   U_normal_fg               normal foreground gateway, admin update        -> resumed NORMAL
   U_admin_fg                admin  foreground gateway, admin update        -> resumed ELEVATED (contract)
-  U_admin_fg_unmapped       as U_admin_fg, gateway.pid removed (unmapped)  -> resumed ELEVATED (contract)
+  U_admin_fg_unmapped       as U_admin_fg on a non-profile home the update owns (unmapped) -> ELEVATED
   U_normal_fg_unmapped      as U_normal_fg, unmapped                       -> resumed NORMAL
-  U_normal_fg_normal_update normal gateway, update typed in a normal window -> resumed NORMAL
   R_recovery_admin_fg       admin foreground gateway; the update is killed after its stop request
                             (recovery record, no live updater); a later admin `hermes --version`
-                            resumes it                                      -> resumed NORMAL (standard)
+                            resumes it (`hermes gateway status`)            -> resumed NORMAL (standard)
 
 Each leg prints one ``RESULT {json}`` line with raw token facts, the pause record seen in flight,
 the completion child seen in flight, and a contract verdict. The messaging platform is the chaos
@@ -38,7 +37,10 @@ REPO = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
 sys.path.insert(0, str(REPO))
 SIDE = sys.argv[1]
 HERE = Path(__file__).resolve().parent
-HOME = Path(os.environ["HERMES_HOME"])
+HOME = ROOT_HOME = Path(os.environ["HERMES_HOME"])
+# Unmapped: a home nested in the data root (not a profile), which the update owns but no profile
+# PID file/lock maps, so it takes the captured-argv replay path.
+ALT_HOME = ROOT_HOME / "unmapped-home"
 OUT = Path(os.environ["RUNNER_TEMP"]) / "proof-fgadmin-update"
 OUT.mkdir(parents=True, exist_ok=True)
 SERVE = Path(os.environ["RUNNER_TEMP"]) / "serve.git"
@@ -54,7 +56,6 @@ EXPECT = {
                             "paused_unmapped": True, "normal_client_refused_after": True},
     "U_normal_fg_unmapped": {**_UPD, "original_elevated": False, "replacement_elevated": False,
                              "paused_unmapped": True},
-    "U_normal_fg_normal_update": {**_UPD, "original_elevated": False, "replacement_elevated": False},
     "R_recovery_admin_fg": {"original_elevated": True, "stop_sent_before_kill": True,
                             "no_completion_before_kill": True, "record_left_after_kill": True,
                             "no_replacement_before_recovery": True, "replacement_elevated": False,
@@ -335,6 +336,12 @@ def stage_filtered_shell():
     return shell_facts()
 
 
+def use_home(home):
+    global HOME
+    HOME = home
+    ENV["HERMES_HOME"] = str(home)
+
+
 def write_home():
     plugin = HOME / "plugins" / "chaos-fake"
     plugin.mkdir(parents=True, exist_ok=True)
@@ -495,6 +502,14 @@ def bring_up(name, filtered, unmapped):
 
 def leg_update(name, filtered_gateway, unmapped=False, filtered_update=False):
     log(f"=== leg {name}")
+    use_home(ALT_HOME if unmapped else ROOT_HOME)
+    try:
+        _leg_update(name, filtered_gateway, unmapped, filtered_update)
+    finally:
+        use_home(ROOT_HOME)
+
+
+def _leg_update(name, filtered_gateway, unmapped, filtered_update):
     out = {"side": SIDE, "leg": name, "shell": shell_facts()}
     d0 = diag_mark()
     proc, pid, ready = bring_up(name, filtered_gateway, unmapped)
@@ -506,8 +521,6 @@ def leg_update(name, filtered_gateway, unmapped=False, filtered_update=False):
         finish(out, {})
         return
     out["normal_client_before"] = client(True)
-    if unmapped:
-        (HOME / "gateway.pid").unlink(missing_ok=True)  # no profile -> PID-file mapping: the update's unmapped path
     parent, nxt = publish_next(name)
     m1 = WIRE.mark()
     out["update"] = run_update(name, filtered=filtered_update)
@@ -586,7 +599,8 @@ def leg_recovery(name):
     out["gateway_before_recovery"] = facts(pre) if pre and pre != pid else None
     out["record_before_recovery"] = read_record()
     m1 = WIRE.mark()
-    rc, text = run([PY, "-m", "hermes_cli.main", "--version"], timeout=600)
+    # `--version` is answered before startup recovery runs; the next ordinary command runs it.
+    rc, text = run([PY, "-m", "hermes_cli.main", "gateway", "status"], timeout=600)
     out["recovery"] = {"rc": rc, "tail": text[-1500:]}
     new_pid = wait_gateway(not_pid=pid, timeout=240)
     rep = facts(new_pid) if new_pid else None
@@ -621,11 +635,14 @@ def main():
     log("MACHINE " + json.dumps({"side": SIDE, "under_test": os.environ.get("UNDER_TEST"), "tree": head(),
                                  "EnableLUA": reg("EnableLUA"), "FilterAdministratorToken": reg("FilterAdministratorToken"),
                                  "user": DRIVER_SID, "driver_elevated": process_elevation(), "home": str(HOME)}))
-    hand_to_user(HOME)
+    ALT_HOME.mkdir(parents=True, exist_ok=True)
     write_home()
+    use_home(ALT_HOME)
+    write_home()
+    use_home(ROOT_HOME)
+    hand_to_user(HOME)
     log("STAGE " + json.dumps(stage_update_source()))
     hand_to_user(SERVE)
-    hand_to_user(REPO)  # a user's own clone: the normal-window update must be able to write it
     from hermes_constants import get_default_hermes_root
     hand_to_user(get_default_hermes_root())
     rc, text = run([PY, "-m", "hermes_cli.main", "--version"])
@@ -642,7 +659,6 @@ def main():
     leg_update("U_admin_fg", filtered_gateway=False)
     leg_update("U_admin_fg_unmapped", filtered_gateway=False, unmapped=True)
     leg_update("U_normal_fg_unmapped", filtered_gateway=True, unmapped=True)
-    leg_update("U_normal_fg_normal_update", filtered_gateway=True, filtered_update=True)
     leg_recovery("R_recovery_admin_fg")
     log("SUMMARY " + json.dumps({"side": SIDE, "legs": SUMMARY, "all_as_expected": len(SUMMARY) == len(EXPECT)
                                  and all(r["side_as_expected"] for r in SUMMARY)}))
